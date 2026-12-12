@@ -54,11 +54,41 @@ pub struct BufferSize {
     pub granularity: Option<Granularity>,
 }
 
+impl BufferSize {
+    /// Classifies a size in ASIO samples from the driver's declaration.
+    /// `Some(true)` indicates a candidate, `Some(false)` excludes the size and
+    /// `None` means the declaration is inconclusive. Creation can still fail.
+    #[must_use]
+    pub fn supports(&self, samples: i32) -> Option<bool> {
+        if self.min <= 0 || !(self.min..=self.max).contains(&samples) {
+            return Some(false);
+        }
+        match self.granularity {
+            None => (samples == self.preferred).then_some(true),
+            Some(Granularity::Linear { step }) => {
+                Some(step.get() > 0 && (samples - self.min) % step.get() == 0)
+            }
+            Some(Granularity::Exponential) => {
+                // 非二次幂下界时，从 min 倍增和区间内绝对二次幂会分歧。
+                // 这时只确认驱动明确给出的首选值，不推断其他有争议的尺寸。
+                let from_min = samples % self.min == 0
+                    && (samples / self.min).cast_unsigned().is_power_of_two();
+                let absolute = samples.cast_unsigned().is_power_of_two();
+                if from_min == absolute {
+                    Some(from_min)
+                } else {
+                    (samples == self.preferred).then_some(true)
+                }
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Granularity {
     /// Supported buffer sizes increase in linear steps (`range.start` + n * `step`)
     Linear { step: NonZeroI32 },
-    /// Powers of two within the reported range.
+    /// Exponential spacing. See [`BufferSize::supports`] for ambiguous minima.
     Exponential,
 }
 

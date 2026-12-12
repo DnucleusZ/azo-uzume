@@ -783,6 +783,58 @@ fn clock_capacity_and_initialized_storage_bound_driver_output() {
 }
 
 #[test]
+fn ambiguous_exponential_range_only_confirms_an_explicit_plausible_preference() {
+    let (owner, probe) = initialized_owner();
+    for (preferred, other) in [(96, 128), (128, 96)] {
+        probe.behavior.borrow_mut().sizes = (48, 384, preferred, -1);
+        let sizes = owner.buffer_size().unwrap();
+        assert_eq!(sizes.supports(preferred), Some(true));
+        assert_eq!(sizes.supports(other), None);
+        assert_eq!(sizes.supports(192), None);
+        assert_eq!(sizes.supports(97), Some(false));
+        assert_eq!(sizes.supports(512), Some(false));
+    }
+    // 97 / 48 截断为 2，但 97 不属于任何一种指数序列。
+    probe.behavior.borrow_mut().sizes = (48, 384, 97, -1);
+    assert!(matches!(
+        owner.buffer_size(),
+        Err(Error::InvalidResponse {
+            operation: "get_buffer_size",
+            ..
+        })
+    ));
+}
+
+#[test]
+fn declared_sizes_distinguish_steps_bounds_and_missing_granularity() {
+    let (owner, probe) = initialized_owner();
+    let query = |sizes| {
+        probe.behavior.borrow_mut().sizes = sizes;
+        owner.buffer_size().unwrap()
+    };
+
+    let linear = query((8, 1024, 56, 16));
+    assert_eq!(
+        [8, 16, 56, 1016, 1024].map(|n| linear.supports(n)),
+        [Some(true), Some(false), Some(true), Some(true), Some(false)]
+    );
+    let fixed = query((192, 192, 192, 0));
+    assert_eq!(fixed.supports(192), Some(true));
+    assert_eq!(fixed.supports(193), Some(false));
+    let unspecified = query((64, 512, 256, 0));
+    assert_eq!(unspecified.supports(256), Some(true));
+    assert_eq!(unspecified.supports(128), None);
+
+    let exponential = query((128, i32::MAX, 256, -1));
+    for n in [128, 256, 512, 1 << 30] {
+        assert_eq!(exponential.supports(n), Some(true));
+    }
+    for n in [i32::MIN, 0, 64, 129, 384, i32::MAX] {
+        assert_eq!(exponential.supports(n), Some(false));
+    }
+}
+
+#[test]
 fn omitted_or_invalid_scalar_query_outputs_are_rejected() {
     let (mut owner, probe) = initialized_owner();
     probe.behavior.borrow_mut().write_outputs = false;
