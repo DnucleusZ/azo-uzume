@@ -233,36 +233,21 @@ impl Owner {
                 &raw mut granularity,
             )
         })?;
-        if min <= 0 || max < min || !(min..=max).contains(&preferred) {
-            return Err(invalid_response(
-                "get_buffer_size",
-                "invalid range or preferred size",
-            ));
-        }
-        let granularity = NonZeroI32::new(granularity)
-            .map(Granularity::try_from)
-            .transpose()?;
-        match granularity {
-            Some(Granularity::Linear { step }) if (preferred - min) % step.get() != 0 => {
-                return Err(invalid_response(
-                    "get_buffer_size",
-                    "preferred size is off the step grid",
-                ));
-            }
-            Some(Granularity::Exponential) if !(preferred as u32).is_power_of_two() => {
-                return Err(invalid_response(
-                    "get_buffer_size",
-                    "preferred size is not a power of two",
-                ));
-            }
-            _ => {}
-        }
-        Ok(dto::BufferSize {
+        let sizes = dto::BufferSize {
             min,
             max,
             preferred,
-            granularity,
-        })
+            granularity: NonZeroI32::new(granularity)
+                .map(Granularity::try_from)
+                .transpose()?,
+        };
+        if sizes.supports(preferred) != Some(true) {
+            return Err(invalid_response(
+                "get_buffer_size",
+                "invalid range or preferred size outside the reported grid",
+            ));
+        }
+        Ok(sizes)
     }
 
     pub fn can_sample_rate(&self, sample_rate: sys::SampleRate) -> Result<()> {

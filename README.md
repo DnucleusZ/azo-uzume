@@ -12,6 +12,16 @@ The `azo` and `azo-sys` packages use the downstream version `0.6.0-dev.1`. Both 
 
 The application owns audio dispatch, sample interpretation, queueing, message pumping on the owner thread and process supervision. This library does not add an audio queue or a control-proxy thread. Driver calls are synchronous and may block indefinitely; a process boundary is required when the application needs a hard termination limit.
 
+### Choosing a buffer size
+
+`Owner::buffer_size()` returns the driver's current declaration. Call `BufferSize::supports(samples)` with the requested ASIO sample count. `Some(true)` identifies a candidate, `Some(false)` excludes the size, and `None` means the declaration leaves the size uncertain. A successful `create_buffers` call establishes acceptance of the requested count. The preferred size can change after creation and does not measure allocated memory.
+
+The [ASIO SDK 2.3.5](https://download.steinberg.net/sdk_downloads/ASIO-SDK_2.3.5_2026-12-10.zip) describes exponential sizes starting at the minimum (`common/asio.h`, `ASIOGetBufferSize`). For positive steps, [Steinberg's example](https://forums.steinberg.net/t/clarification-on-asio-spec-for-buffer-size-granulatity/201896) confirms that the sequence starts at the minimum. A minimum of 8 and a step of 16 therefore allow 56. The maximum bounds the sequence and can fall between steps.
+
+When the minimum is a power of two, doubling it and selecting powers of two in range give the same candidates. For other minima, hosts differ. [Ardour](https://github.com/Ardour/ardour/blob/048a0085ec42f1108a31b58281abfea2e49b4725/libs/backends/portaudio/portaudio_io.cc#L251-L263) doubles the minimum. [OpenMPT](https://github.com/OpenMPT/openmpt/blob/be8b839bcc7d60b58ae8ed28d239cdef7d999626/src/openmpt/sounddevice/SoundDeviceASIO.cpp#L312-L325) considers absolute powers of two for these ranges.
+
+This library uses a conservative policy for ambiguous declarations. For an exponential range of 48 through 384, either 96 or 128 is a candidate when explicitly preferred. The other size remains uncertain. A preference of 97 contradicts both interpretations and fails the query. With zero granularity, only the preferred size is confirmed within the range. In every case, out-of-range requests are excluded.
+
 ### Registration lifetime
 
 Before entering `create_buffers`, the application must publish its callback dispatch and make all callback-accessible resources valid for the documented lifetime. The library holds its registration arrays and callback table at stable addresses before calling the driver. A driver may call back synchronously during create, start or stop, including calls that ultimately fail.
