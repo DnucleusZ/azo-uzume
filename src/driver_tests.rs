@@ -58,6 +58,7 @@ struct Behavior {
     counts: (i32, i32),
     latencies: (i32, i32),
     sizes: (i32, i32, i32, i32),
+    write_granularity: bool,
     rate: f64,
     clock_count: i32,
     clock_current: sys::Bool,
@@ -83,6 +84,7 @@ impl Default for Behavior {
             counts: (0, 2),
             latencies: (0, 64),
             sizes: (16, 256, 64, -1),
+            write_granularity: true,
             rate: 48_000.0,
             clock_count: 1,
             clock_current: sys::Bool::TRUE,
@@ -108,6 +110,7 @@ struct Probe {
     disposes: Cell<usize>,
     infos: Cell<*mut sys::BufferInfo>,
     callbacks: Cell<*mut sys::Callbacks>,
+    create_sizes: RefCell<Vec<i32>>,
     capacities: RefCell<Vec<i32>>,
     audio: UnsafeCell<[u8; 16]>,
 }
@@ -142,6 +145,7 @@ fn fake_owner() -> (Owner, Rc<Probe>) {
         disposes: Cell::new(0),
         infos: Cell::new(ptr::null_mut()),
         callbacks: Cell::new(ptr::null_mut()),
+        create_sizes: RefCell::new(Vec::new()),
         capacities: RefCell::new(Vec::new()),
         audio: UnsafeCell::new([0; 16]),
     });
@@ -297,7 +301,9 @@ unsafe extern "system" fn buffer_size(
             *min = behavior.sizes.0;
             *max = behavior.sizes.1;
             *preferred = behavior.sizes.2;
-            *granularity = behavior.sizes.3;
+            if behavior.write_granularity {
+                *granularity = behavior.sizes.3;
+            }
         }
     }
     behavior.query_code
@@ -397,11 +403,12 @@ unsafe extern "system" fn create_buffers(
     this: *mut c_void,
     infos: *mut sys::BufferInfo,
     count: i32,
-    _: i32,
+    frames: i32,
     callbacks: *mut sys::Callbacks,
 ) -> sys::ResultCode {
     let probe = unsafe { probe(this) };
     probe.event("create.enter");
+    probe.create_sizes.borrow_mut().push(frames);
     probe.infos.set(infos);
     probe.callbacks.set(callbacks);
     let behavior = probe.behavior.borrow().clone();
@@ -806,6 +813,63 @@ fn ambiguous_exponential_range_only_confirms_an_explicit_plausible_preference() 
 }
 
 #[test]
+fn inconclusive_size_is_forwarded_once_and_only_driver_success_accepts_it() {
+    for code in [sys::ResultCode::OK, sys::ResultCode::INVALID_PARAMETER] {
+        let (mut owner, probe) = initialized_owner();
+        probe.behavior.borrow_mut().sizes = (48, 384, 96, -1);
+        probe.behavior.borrow_mut().create_code = code;
+        let before = owner.buffer_size().unwrap();
+        assert_eq!(before.supports(128), None);
+
+        // 明确请求有歧义的尺寸。只检查注册参数和元数据，不读取音频内存。
+        let result = unsafe { owner.create_buffers(&[CHANNEL], 128, callbacks()) };
+        assert_eq!(&*probe.create_sizes.borrow(), &[128]);
+        if code == sys::ResultCode::OK {
+            result.unwrap();
+            assert!(owner.buffer_infos().is_some());
+            probe.behavior.borrow_mut().sizes.2 = 128;
+            let after = owner.buffer_size().unwrap();
+            assert_eq!(after.supports(128), Some(true));
+            assert_eq!(after.supports(96), None);
+        } else {
+            assert!(matches!(
+                result,
+                Err(Error::Driver {
+                    operation: "create_buffers",
+                    code: sys::ResultCode::INVALID_PARAMETER,
+                })
+            ));
+            assert!(owner.buffer_infos().is_none());
+        }
+        owner.stop().unwrap();
+    }
+}
+
+#[test]
+fn contradictory_public_buffer_fields_cannot_confirm_other_sizes() {
+    let (owner, probe) = initialized_owner();
+    for (min, max, preferred, step, invalid, candidate) in [
+        (8, 1024, 56, 16, 55, 56),
+        (16, 4096, 256, -1, 257, 512),
+        (16, 4096, 256, -1, 8192, 256),
+    ] {
+        probe.behavior.borrow_mut().sizes = (min, max, preferred, step);
+        let mut sizes = owner.buffer_size().unwrap();
+        assert_eq!(sizes.supports(candidate), Some(true));
+        sizes.preferred = invalid;
+        assert_eq!(sizes.supports(candidate), None);
+        probe.behavior.borrow_mut().sizes.2 = invalid;
+        assert!(matches!(
+            owner.buffer_size(),
+            Err(Error::InvalidResponse {
+                operation: "get_buffer_size",
+                ..
+            })
+        ));
+    }
+}
+
+#[test]
 fn declared_sizes_distinguish_steps_bounds_and_missing_granularity() {
     let (owner, probe) = initialized_owner();
     let query = |sizes| {
@@ -817,6 +881,11 @@ fn declared_sizes_distinguish_steps_bounds_and_missing_granularity() {
     assert_eq!(
         [8, 16, 56, 1016, 1024].map(|n| linear.supports(n)),
         [Some(true), Some(false), Some(true), Some(true), Some(false)]
+    );
+    let wide = query((1, i32::MAX, i32::MAX, i32::MAX - 1));
+    assert_eq!(
+        [1, i32::MAX - 1, i32::MAX].map(|n| wide.supports(n)),
+        [Some(true), Some(false), Some(true)]
     );
     let fixed = query((192, 192, 192, 0));
     assert_eq!(fixed.supports(192), Some(true));
@@ -844,6 +913,16 @@ fn omitted_or_invalid_scalar_query_outputs_are_rejected() {
     assert!(owner.get_sample_rate().is_err());
     assert!(owner.channel_info(CHANNEL).is_err());
     probe.behavior.borrow_mut().write_outputs = true;
+    // 其他三项均有效时，漏写步进仍须与显式的 -1 或 0 区分。
+    probe.behavior.borrow_mut().write_granularity = false;
+    assert!(matches!(
+        owner.buffer_size(),
+        Err(Error::InvalidResponse {
+            operation: "get_buffer_size",
+            ..
+        })
+    ));
+    probe.behavior.borrow_mut().write_granularity = true;
     probe.behavior.borrow_mut().counts = (-1, 2);
     probe.behavior.borrow_mut().latencies = (0, -1);
     assert!(owner.channel_counts().is_err());
@@ -853,6 +932,7 @@ fn omitted_or_invalid_scalar_query_outputs_are_rejected() {
         (64, 16, 32, 0),
         (16, 256, 512, -1),
         (16, 256, 64, -2),
+        (16, 256, 64, i32::MIN),
         (16, 256, 63, -1),
         (16, 256, 65, 16),
     ] {

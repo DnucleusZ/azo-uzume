@@ -58,13 +58,26 @@ impl BufferSize {
     /// Classifies a size in ASIO samples from the driver's declaration.
     /// `Some(true)` indicates a candidate, `Some(false)` excludes the size and
     /// `None` means the declaration is inconclusive. Creation can still fail.
+    /// A contradictory declaration assembled by the caller returns `None`.
+    /// [`Owner::buffer_size`](crate::driver::Owner::buffer_size) rejects it.
     #[must_use]
     pub fn supports(&self, samples: i32) -> Option<bool> {
+        // 字段可独立修改。首选值与声明冲突时，不能据此确认任何候选。
+        if self.grid_membership(self.preferred) == Some(false) {
+            return None;
+        }
+        if samples == self.preferred {
+            return Some(true);
+        }
+        self.grid_membership(samples)
+    }
+
+    fn grid_membership(&self, samples: i32) -> Option<bool> {
         if self.min <= 0 || !(self.min..=self.max).contains(&samples) {
             return Some(false);
         }
         match self.granularity {
-            None => (samples == self.preferred).then_some(true),
+            None => None,
             Some(Granularity::Linear { step }) => {
                 Some(step.get() > 0 && (samples - self.min) % step.get() == 0)
             }
@@ -74,11 +87,7 @@ impl BufferSize {
                 let from_min = samples % self.min == 0
                     && (samples / self.min).cast_unsigned().is_power_of_two();
                 let absolute = samples.cast_unsigned().is_power_of_two();
-                if from_min == absolute {
-                    Some(from_min)
-                } else {
-                    (samples == self.preferred).then_some(true)
-                }
+                (from_min == absolute).then_some(from_min)
             }
         }
     }
